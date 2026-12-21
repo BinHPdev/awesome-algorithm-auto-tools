@@ -4,28 +4,24 @@ on:
   schedule:
     # 每周五中午 12:00 北京时间 (UTC+8) = 04:00 UTC
     - cron: '0 4 * * 5'
-    # 补跑：周六/周日/周一同一时间。runner 在这台 Mac 上，合盖用电池时会休眠，
-    # 领到 job 后跑到一半断联（"runner lost communication"，2026-10-23、11-06 两次）。
-    # 下方 guard 步骤会在本周已有成功运行时直接跳过，所以补跑不会重复更新。
-    - cron: '0 4 * * 6,0,1'
   workflow_dispatch:
     # 支持手动触发
 
 jobs:
   update:
-    # 在本地 Mac 执行（复用 ClaudeNotice 的 self-hosted runner）
-    runs-on: self-hosted
+    # GitHub 托管 runner（公开仓库免费）。2026-12 之前跑在本地 Mac 的 self-hosted
+    # runner 上，故障不断：合盖休眠断联（10-23、11-06）、公司 CorpLink（飞连）接管
+    # 网络导致访问 GitHub 时断时续（12-21），以及为补跑加的去重 guard 把"跳过"也算
+    # 成功、两周没真正更新。认证早已改为环境变量 token，不再依赖本机钥匙串，故迁出。
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       issues: write
-      actions: read
 
     timeout-minutes: 60
 
     # ── 认证说明 ──────────────────────────────────────────────
-    # self-hosted runner 是 launchd LaunchAgent，无法读取 GUI 登录会话钥匙串里的
-    # claude.ai 订阅登录态（macOS 上 Claude Code 只用钥匙串、无文件回退），
-    # 因此 CI 里必须通过环境变量提供凭据。
+    # CI 里通过环境变量提供凭据（runner 上没有任何登录态）。
     #
     # 首选：CLAUDE_CODE_OAUTH_TOKEN —— 订阅额度、免费。
     #   注意：这个 token 会被服务端吊销（重新 /login、logout、再次 setup-token
@@ -42,35 +38,14 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
 
     steps:
-      - name: 本周是否已成功运行（补跑去重）
-        id: guard
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # 手动触发总是执行；定时触发时，近 6 天内已有成功运行就跳过
-          if [ "$GITHUB_EVENT_NAME" != "schedule" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          SINCE=$(date -u -v-6d +%Y-%m-%dT%H:%M:%SZ)
-          N=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow weekly-update.yml \
-                --status success --created ">$SINCE" --json databaseId --jq 'length')
-          if [ "${N:-0}" -gt 0 ]; then
-            echo "✅ 近 6 天已有 $N 次成功运行，本次补跑跳过"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: 检出代码
-        if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v5
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 拉取最新代码
-        if: steps.guard.outputs.skip != 'true'
         run: |
-          # 国内访问 GitHub 偶发网络抖动（HTTP2 framing / 连接超时），加 3 次重试
+          # 网络偶发抖动时重试 3 次
           for attempt in 1 2 3; do
             if git pull origin main --rebase; then
               break
@@ -86,9 +61,9 @@ jobs:
           done
 
       - name: 检查 Claude CLI 与认证
-        if: steps.guard.outputs.skip != 'true'
         timeout-minutes: 5
         run: |
+          npm install -g @anthropic-ai/claude-code > /dev/null 2>&1 || npm install -g @anthropic-ai/claude-code
           command -v claude || { echo "❌ claude CLI not found"; exit 1; }
           claude --version || true
 
@@ -119,7 +94,7 @@ jobs:
             sed -e 's/^/   /' "$PROBE_LOG" | head -20
             if grep -qiE 'revoked|expired|401|Not logged in|invalid.*(token|api key)' "$PROBE_LOG"; then
               echo ""
-              echo "   → token 已失效/被吊销。刷新步骤（在真实终端里执行，不要用后台 runner）："
+              echo "   → token 已失效/被吊销。刷新步骤（在本机终端执行）："
               echo "       claude setup-token"
               echo "       gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo $GITHUB_REPOSITORY --body \"<token>\""
             fi
@@ -127,13 +102,9 @@ jobs:
           fi
 
       - name: 运行 Claude Code 搜索更新
-        if: steps.guard.outputs.skip != 'true'
         timeout-minutes: 45
         run: |
           set -o pipefail
-          # 防止 Mac 休眠
-          caffeinate -s -w $$ &
-
           PROMPT="Today is $(date +%Y-%m-%d). $(cat .github/prompts/weekly-update.md)"
           echo "🔍 开始搜索最新算法自动化工具..."
 
@@ -149,7 +120,6 @@ jobs:
           echo "✅ Claude 搜索完成"
 
       - name: 提交并推送
-        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name  "AlgoTools Bot"
           git config user.email "bot@awesome-algo-tools.local"
@@ -203,7 +173,7 @@ jobs:
             "" \
             '最常见原因是 `CLAUDE_CODE_OAUTH_TOKEN` 被服务端吊销或过期，日志里会出现' \
             '`401 OAuth access token has been revoked`。' \
-            "在**真实终端**里刷新（后台 runner 读不到钥匙串）：" \
+            "在本机终端里刷新：" \
             "" \
             '```bash' \
             "claude setup-token" \
