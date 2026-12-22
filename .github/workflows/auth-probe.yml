@@ -1,0 +1,39 @@
+name: Daily Claude Auth Probe
+
+# 每天探测一次 Claude 凭据。token 被吊销时当天就开 issue（指派给仓库所有者），
+# 不必等到周五主任务失败才发现；恢复后自动关闭该 issue。
+on:
+  schedule:
+    - cron: '0 1 * * *'   # 每天 09:00 北京时间
+  workflow_dispatch:
+    inputs:
+      simulate_bad_token:
+        description: '用一个假 token 演练告警链路（检测失效 → 开 issue 指派给所有者）'
+        type: boolean
+        default: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    timeout-minutes: 15
+    env:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.simulate_bad_token && 'sk-ant-oat01-invalid-drill-token' || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 探测凭据
+        run: bash .github/scripts/claude-setup.sh
+      - name: 恢复后自动关闭 token 失效 issue
+        run: |
+          N=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title \
+            --jq 'map(select(.title == "Claude token 失效：周更会失败，请刷新")) | .[0].number // empty')
+          if [ -n "$N" ]; then
+            gh issue close "$N" --repo "$GITHUB_REPOSITORY" -c "凭据已恢复（$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID）"
+          fi
+      - name: 失败时提醒
+        if: failure()
+        run: bash .github/scripts/notify-failure.sh "Daily Claude Auth Probe"
